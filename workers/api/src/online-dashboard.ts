@@ -53,23 +53,28 @@ export async function onlineDashboard(db: D1Database, site: string, now: number,
           WHERE event IN ('page_pulse','page_leave','engagement') AND duration_ms IS NOT NULL GROUP BY bucket,session_id
         ) GROUP BY bucket
       ), visit_stats AS (
-        SELECT b.bucket,COUNT(*) AS sessions,
-          ROUND(AVG(v.pv<2 AND v.interactive=0),2) AS bounce_rate, AVG(v.pv<=1) AS bounce_rate_single,
-          ROUND(AVG(v.last-v.first)/1000.0)*1000 AS visit_duration_ms
+        SELECT b.bucket,COUNT(*) AS sessions,AVG(v.pv<=1) AS bounce_rate_single
         FROM per_bucket b JOIN visits v ON (b.bucket=-1 OR (v.first<b.bucket+${STEP} AND v.last>=b.bucket))
         JOIN candidates c USING(session_id) JOIN people p ON p.visitor_id=c.visitor_id
         WHERE v.last>=? GROUP BY b.bucket
+      ), pvuv_stats AS (
+        SELECT b.bucket,ROUND(AVG(v.metric_bounce),4) AS bounce_rate,
+          CAST(AVG(v.metric_duration) AS INTEGER) AS visit_duration_ms
+        FROM per_bucket b JOIN pvuv_visits v ON (b.bucket=-1 OR (v.metric_start>=b.bucket AND v.metric_start<b.bucket+${STEP}))
+        JOIN candidates c USING(session_id) JOIN people p ON p.visitor_id=c.visitor_id
+        WHERE v.metric_start>=? GROUP BY b.bucket
       )
       SELECT 'person' AS kind, json_object('visitor_id',visitor_id,'ts',ts,'pv',pv,${dimensionNames.map(k => `'${k}',${k}`).join(',')}) AS payload
         FROM people JOIN (SELECT visitor_id,SUM(event='pageview') AS pv FROM activity GROUP BY visitor_id) USING(visitor_id)
       UNION ALL SELECT 'stats',json_object('bucket',bucket,'uv',b.uv,'pv',b.pv,'sessions',COALESCE(v.sessions,0),
         'pv_per_visitor',1.0*b.pv/b.uv,'views_per_visit',ROUND(1.0*b.pv/v.sessions,2),
-        'bounce_rate',v.bounce_rate,'bounce_rate_single',v.bounce_rate_single,
-        'avg_duration_ms',d.avg_duration_ms,'visit_duration_ms',v.visit_duration_ms)
+        'bounce_rate',q.bounce_rate,'bounce_rate_single',v.bounce_rate_single,
+        'avg_duration_ms',d.avg_duration_ms,'visit_duration_ms',q.visit_duration_ms)
         FROM per_bucket b LEFT JOIN visit_stats v USING(bucket) LEFT JOIN dwell d USING(bucket)
+        LEFT JOIN pvuv_stats q USING(bucket)
       UNION ALL SELECT 'goal',json_object('key',event,'uv',COUNT(DISTINCT visitor_id),'pv',COUNT(*),'revenue',COALESCE(SUM(revenue_usd),0))
         FROM activity WHERE event NOT IN (${RESERVED_EVENTS_SQL}) GROUP BY event
-    `).bind(...input.args,...tables.flatMap(() => [site,start,now]),site,...values.flat(),start).all<{kind: string; payload: string}>();
+    `).bind(...input.args,...tables.flatMap(() => [site,start,now]),site,...values.flat(),start,start).all<{kind: string; payload: string}>();
     for (const row of result.results) {
       const data = JSON.parse(row.payload);
       if (row.kind === 'stats') {

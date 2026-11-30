@@ -474,8 +474,8 @@ function addSummary(out: Map<string, SiteSummary>, r: SiteSummary): void {
 // GET /sites/:id/overview  — real-time totals over the whole span
 // ---------------------------------------------------------------------------
 
-function visitMilliseconds(seconds: number | null | undefined): number | null {
-  return seconds == null ? null : Math.round(seconds) * 1000;
+function visitSeconds(ms: number | null | undefined): number | null {
+  return ms == null ? null : Math.round(ms / 1000);
 }
 
 export async function overview(db: D1Database, siteId: string, period: Period, filters: Filter[] = []) {
@@ -485,11 +485,11 @@ export async function overview(db: D1Database, siteId: string, period: Period, f
     period: { start: period.start, end: period.end },
     pv: r?.pageviews ?? 0, uv: r?.visitors ?? 0, sessions: r?.visits ?? 0,
     pageviews: r?.pageviews ?? 0, visitors: r?.visitors ?? 0, visits: r?.visits ?? 0,
-    bounce_rate: bouncePercent == null ? null : bouncePercent / 100,
+    bounce_rate: r?.bounce_rate ?? null,
     bounce_rate_percent: bouncePercent,
     bounce_rate_single: r?.single_page_rate ?? null,
-    avg_duration_ms: r?.avg_duration_ms ?? null, visit_duration_ms: visitMilliseconds(r?.visit_duration),
-    visit_duration: r?.visit_duration == null ? null : Math.round(r.visit_duration),
+    avg_duration_ms: r?.avg_duration_ms ?? null, visit_duration_ms: r?.visit_duration_ms ?? null,
+    visit_duration: visitSeconds(r?.visit_duration_ms),
     views_per_visit: r?.views_per_visit ?? null, events: r?.events ?? 0,
     time_on_page: r?.time_on_page ?? null, scroll_depth: r?.scroll_depth ?? null,
     clean_count: r?.clean ?? 0, suspect_count: r?.suspect ?? 0,
@@ -635,11 +635,11 @@ function reportValue(r: ReportRow | undefined, metric: string): number | null {
     case 'pageviews':
     case 'pv': return r?.pageviews ?? 0;
     case 'events': return r?.events ?? 0;
-    case 'bounce_rate': return r?.bounce_rate == null ? null : Math.round(100 * r.bounce_rate) / 100;
+    case 'bounce_rate': return r?.bounce_rate ?? null;
     case 'bounce_rate_percent': return r?.bounce_rate == null ? null : Math.round(100 * r.bounce_rate);
     case 'bounce_rate_single': return r?.single_page_rate ?? null;
-    case 'visit_duration': return r?.visit_duration == null ? null : Math.round(r.visit_duration);
-    case 'visit_duration_ms': return visitMilliseconds(r?.visit_duration);
+    case 'visit_duration': return visitSeconds(r?.visit_duration_ms);
+    case 'visit_duration_ms': return r?.visit_duration_ms ?? null;
     case 'views_per_visit': return r?.views_per_visit ?? null;
     case 'pv_per_visitor': return r?.visitors ? Math.round(100 * r.pageviews / r.visitors) / 100 : null;
     case 'avg_duration_ms': return r?.avg_duration_ms ?? null;

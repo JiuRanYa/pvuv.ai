@@ -72,7 +72,8 @@ const groupedDimensions: Record<string, string> = {
 export function hasReportDimension(dim: string) {
   return Object.hasOwn(groupedDimensions, dim);
 }
-const visitMetrics = new Set(['visits','sessions','bounce_rate','bounce_rate_percent','bounce_rate_single','visit_duration','visit_duration_ms','views_per_visit']);
+const visitMetrics = new Set(['visits','sessions','bounce_rate_single','views_per_visit']);
+const pvuvMetrics = new Set(['bounce_rate','bounce_rate_percent','visit_duration','visit_duration_ms']);
 const engagementMetrics = new Set(['avg_duration_ms','time_on_page','scroll_depth']);
 const clauses = (filters: Filter[], dimension: Record<string,string>, values: unknown[]) =>
   filters.filter(f=>Object.hasOwn(dimension,f.dim)).map(f=>{
@@ -90,7 +91,7 @@ export interface ReportRow {
   events: number;
   bounce_rate: number | null;
   single_page_rate: number | null;
-  visit_duration: number | null;
+  visit_duration_ms: number | null;
   views_per_visit: number | null;
   time_on_page: number | null;
   scroll_depth: number | null;
@@ -126,7 +127,7 @@ export async function reportInput(db: D1Database, siteId: string, period: Period
   const goalFilters = clauses(goals, {goal: 'e.event'}, goalBinds);
   const base = tables.map(table => `
     SELECT t.id,t.site_id,t.visitor_id,t.session_id,t.ts,t.event,t.path,t.hostname,t.duration_ms,t.scroll_depth,
-           t.verdict,t.props,t.browser,t.os,t.region,t.city,t.utm_source,t.utm_term,t.utm_content,
+           t.verdict,t.browser,t.os,t.region,t.city,t.utm_source,t.utm_term,t.utm_content,
            t.ft_source,t.ft_medium,t.ft_campaign,t.revenue_usd,t.revenue,t.currency
     FROM candidates c CROSS JOIN ${table} t INDEXED BY idx_ev${table.slice(7)}_session
        ON t.session_id=c.session_id AND t.site_id=c.site_id
@@ -146,13 +147,38 @@ export async function reportInput(db: D1Database, siteId: string, period: Period
     ), assembled AS (
       SELECT session_id,visit_no,MIN(ts) AS first,MAX(ts) AS last,
         SUM(event='pageview') AS pv,
-        MAX(CASE WHEN event<>'pageview' THEN
-          CASE WHEN json_valid(props) THEN COALESCE(json_extract(props,'$.interactive'),1) <> 0 ELSE 1 END ELSE 0 END) AS interactive,
+        MAX(ts) FILTER (WHERE event='pageview') AS last_pageview,
+        MAX(${conversion}) AS has_conversion,
         SUBSTR(MIN(printf('%016d%016d',ts,id)||path) FILTER (WHERE event='pageview'),33) AS entry,
         SUBSTR(MAX(printf('%016d%016d',ts,id)||path) FILTER (WHERE event='pageview'),33) AS exit
       FROM numbered e GROUP BY session_id,visit_no
     ), visits AS MATERIALIZED (
       SELECT * FROM assembled ${visitFilters.length ? 'WHERE '+visitFilters.join(' AND ') : ''}
+    ), tab_parts AS (
+      SELECT a.session_id,a.visit_no,a.first,
+        LEAD(a.first) OVER (PARTITION BY a.session_id ORDER BY a.visit_no) AS next_start,
+        MAX(a.visit_no) OVER (PARTITION BY a.session_id) AS last_part
+      FROM assembled a JOIN candidates c USING(session_id)
+      WHERE c.visitor_id=c.session_id
+    ), split_dwell AS (
+      SELECT t.session_id,t.visit_no,SUM(r.duration_ms) AS dwell
+      FROM tab_parts t JOIN raw r ON r.session_id=t.session_id AND r.ts>=t.first
+        AND (t.next_start IS NULL OR r.ts<t.next_start)
+      WHERE t.last_part>0 AND r.duration_ms>0 AND r.verdict NOT IN ('bot','crawler')
+      GROUP BY t.session_id,t.visit_no
+    ), pvuv_visits AS (
+      -- Regular visits already have the upstream metrics from the consumer.
+      -- Old PoE tabs reused their session ID. Apply the same rules to each
+      -- reconstructed visit instead of borrowing the whole tab's counters.
+      SELECT v.*,
+        CASE WHEN t.last_part>0 THEN v.first ELSE c.started_at END AS metric_start,
+        CASE WHEN t.last_part>0 THEN v.last_pageview-v.first ELSE c.last_pageview_at-c.started_at END AS metric_duration,
+        CASE WHEN t.last_part>0 THEN v.pv<2 AND v.has_conversion=0 AND COALESCE(d.dwell,0) <
+          1000 * COALESCE((SELECT engaged_seconds FROM sites WHERE site_id=c.site_id AND engaged_seconds>0),15)
+          ELSE COALESCE(c.is_bounce,0)=1 END AS metric_bounce
+      FROM visits v JOIN candidates c USING(session_id)
+      LEFT JOIN tab_parts t USING(session_id,visit_no)
+      LEFT JOIN split_dwell d USING(session_id,visit_no)
     )` : ''}, eligible AS MATERIALIZED (
       SELECT e.* FROM ${reconstruct ? 'numbered' : 'raw'} e WHERE e.ts>=? AND e.ts<?
         ${reconstruct ? '' : `AND e.event NOT IN ${engagement} AND e.event<>'identify' AND e.verdict NOT IN ('bot','crawler')`}
@@ -172,10 +198,11 @@ export async function reportMetrics(
 ): Promise<ReportRow[]> {
   if (!buckets.length) return [];
   const wantVisits = !metric || visitMetrics.has(metric);
+  const wantPvuv = !metric || pvuvMetrics.has(metric);
   const wantEngagement = !metric || engagementMetrics.has(metric);
-  const wantEvents = !metric || metric === 'views_per_visit' || (!wantVisits && !wantEngagement);
+  const wantEvents = !metric || metric === 'views_per_visit' || (!wantVisits && !wantPvuv && !wantEngagement);
   const wantInvalid = !metric || metric === 'bot_count' || metric === 'crawler_count';
-  const input = await reportInput(db, siteId, period, filters, wantVisits);
+  const input = await reportInput(db, siteId, period, filters, wantVisits || wantPvuv);
   if (!input) return [];
   const paths = filters.find(f => f.dim === 'page');
   const pageValues = paths ? paths.values?.length ? paths.values : [paths.value] : null;
@@ -188,10 +215,15 @@ export async function reportMetrics(
       SELECT b.slot,v.* FROM bins b JOIN visits v ON v.first<b.z AND v.last>=b.a
       WHERE ${input.matchingVisit ? 'EXISTS(SELECT 1 FROM matching m WHERE m.session_id=v.session_id AND m.visit_no=v.visit_no AND m.ts>=b.a AND m.ts<b.z)' : '1'}
     ), visit_stats AS (
-      SELECT slot,COUNT(*) AS visits,AVG(last-first)/1000.0 AS visit_duration,
-        AVG(CASE WHEN ? IS NULL OR entry IN (SELECT value FROM json_each(?)) THEN pv<2 AND interactive=0 END) AS bounce_rate,
-        AVG(pv<=1) AS single_page_rate
-      FROM active GROUP BY slot
+      SELECT slot,COUNT(*) AS visits,AVG(pv<=1) AS single_page_rate FROM active GROUP BY slot
+    )` : ''}
+    ${wantPvuv ? `, pvuv_stats AS (
+      SELECT b.slot,ROUND(AVG(v.metric_bounce),4) AS bounce_rate,
+        CAST(AVG(v.metric_duration) AS INTEGER) AS visit_duration_ms
+      FROM bins b JOIN pvuv_visits v ON v.metric_start>=b.a AND v.metric_start<b.z
+      WHERE (? IS NULL OR v.entry IN (SELECT value FROM json_each(?)))
+        ${input.matchingVisit ? 'AND EXISTS(SELECT 1 FROM matching m WHERE m.session_id=v.session_id AND m.visit_no=v.visit_no)' : ''}
+      GROUP BY b.slot
     )` : ''}
     ${wantEngagement ? `, engagement_per_visit AS (
       SELECT b.slot,r.session_id,SUM(r.duration_ms) AS dwell,MAX(r.scroll_depth) AS depth
@@ -223,6 +255,7 @@ export async function reportMetrics(
     )` : ''}
     SELECT b.slot
       ${wantVisits ? ',v.*' : ''}
+      ${wantPvuv ? ',q.bounce_rate,q.visit_duration_ms' : ''}
       ${wantEvents ? ',e.*' : ''}
       ${wantVisits && wantEvents ? ',ROUND(1.0 * COALESCE(e.pageviews,0) / v.visits,2) AS views_per_visit' : ''}
       ${wantEngagement ? ',g.avg_duration_ms,CASE WHEN ? THEN ROUND(g.avg_duration_ms/1000.0) END AS time_on_page,CASE WHEN ? THEN g.scroll_depth END AS scroll_depth' : ''}
@@ -230,13 +263,14 @@ export async function reportMetrics(
       ${!metric && input.hasGoal ? ',d.eligible_visitors' : ''}
     FROM bins b
       ${wantVisits ? 'LEFT JOIN visit_stats v USING(slot)' : ''}
+      ${wantPvuv ? 'LEFT JOIN pvuv_stats q USING(slot)' : ''}
       ${wantEvents ? 'LEFT JOIN event_stats e USING(slot)' : ''}
       ${wantEngagement ? 'LEFT JOIN engagement_stats g USING(slot)' : ''}
       ${wantInvalid ? 'LEFT JOIN invalid_stats i USING(slot)' : ''}
       ${!metric && input.hasGoal ? 'LEFT JOIN eligible_stats d USING(slot)' : ''}
     ORDER BY b.slot
   `).bind(JSON.stringify(buckets),...input.args,
-    ...(wantVisits ? [pageValues ? 1 : null,JSON.stringify(pageValues ?? [])] : []),
+    ...(wantPvuv ? [pageValues ? 1 : null,JSON.stringify(pageValues ?? [])] : []),
     ...(wantEngagement ? [pageValues ? 1 : null,JSON.stringify(pageValues ?? []),pageValues ? 1 : 0,pageValues ? 1 : 0] : []))
     .all<ReportRow>();
   return result.results;
@@ -293,11 +327,15 @@ export async function reportBreakdown(
       GROUP BY b.key
     )
     ${includeVisits ? `, visits_by_key AS (
-      SELECT ${visitKey} AS key,COUNT(*) AS visits,COUNT(DISTINCT c.visitor_id) AS uv,
-        SUM(v.pv<2 AND v.interactive=0) AS bounces,
-        ROUND(AVG(v.last-v.first)/1000.0) AS visit_duration
+      SELECT ${visitKey} AS key,COUNT(*) AS visits,COUNT(DISTINCT c.visitor_id) AS uv
       FROM visits v JOIN candidates c USING(session_id)
       WHERE v.first<? AND v.last>=? ${visitMatch}
+      GROUP BY ${visitKey}
+    ), pvuv_by_key AS (
+      SELECT ${visitKey} AS key,COUNT(*) AS bounce_sessions,
+        SUM(v.metric_bounce) AS bounces,ROUND(AVG(v.metric_duration)/1000.0) AS visit_duration
+      FROM pvuv_visits v JOIN candidates c USING(session_id)
+      WHERE v.metric_start<? AND v.metric_start>=? ${visitMatch}
       GROUP BY ${visitKey}
     )` : ''}
     ${isExit ? `, exit_pageviews AS (
@@ -313,20 +351,20 @@ export async function reportBreakdown(
         ROUND(AVG(depth)) AS scroll_depth FROM measured_sessions GROUP BY key
     )` : ''}
     SELECT e.*, d.n AS denominator,g.n AS group_denominator
-      ${includeVisits ? ',v.visits,v.bounces,v.visit_duration,v.uv AS visit_uv' : ''}
+      ${includeVisits ? ',v.visits,v.uv AS visit_uv,q.bounce_sessions,q.bounces,q.visit_duration' : ''}
       ${isExit ? ',x.views AS exit_pageviews' : ''}
       ${isPages ? ',p.total_duration_ms,p.time_on_page,p.scroll_depth' : ''}
     FROM events_by_key e CROSS JOIN denominator d
       JOIN group_denominator g USING(key)
-      ${includeVisits ? 'LEFT JOIN visits_by_key v USING(key)' : ''}
+      ${includeVisits ? 'LEFT JOIN visits_by_key v USING(key) LEFT JOIN pvuv_by_key q USING(key)' : ''}
       ${isExit ? 'LEFT JOIN exit_pageviews x USING(key)' : ''}
       ${isPages ? 'LEFT JOIN measured_pages p USING(key)' : ''}
     ORDER BY ${isEntryExit ? 'v.uv' : 'e.uv'} DESC, e.pv DESC,e.key LIMIT ?
-  `).bind(...input.args,...(includeVisits ? [Math.min(period.endTs,period.now+1),period.startTs] : []),
+  `).bind(...input.args,...(includeVisits ? [Math.min(period.endTs,period.now+1),period.startTs,Math.min(period.endTs,period.now+1),period.startTs] : []),
     ...(isPages ? [period.startTs,Math.min(period.endTs,period.now+1)] : []),limit).all<{
       key: string; uv: number; pv: number; events: number; pv_clean: number; uv_clean: number;
       sales: number; total: number | null; currency: string | null; revenue: number;
-      denominator: number; group_denominator: number; visits?: number; bounces?: number;
+      denominator: number; group_denominator: number; visits?: number; bounces?: number; bounce_sessions?: number;
       visit_uv?: number; visit_duration?: number; total_duration_ms?: number;
       time_on_page?: number; scroll_depth?: number; exit_pageviews?: number;
     }>();
@@ -335,7 +373,7 @@ export async function reportBreakdown(
     return {
       key: r.key, ...(isPages ? {path:r.key} : {}), uv, pv: r.pv, events: r.events,
       pv_clean: r.pv_clean, uv_clean: r.uv_clean, sessions: r.visits ?? null, bounces: r.bounces ?? null,
-      bounce_rate_percent: r.visits ? Math.round(100 * (r.bounces ?? 0) / r.visits) : null,
+      bounce_rate_percent: r.bounce_sessions ? Math.round(100 * (r.bounces ?? 0) / r.bounce_sessions) : null,
       views_per_visit: r.visits ? Math.round(100 * r.pv / r.visits) / 100 : null,
       visit_duration: r.visit_duration ?? null, percentage: reportPercent(uv,r.denominator),
       ...(isExit ? {exit_rate:reportPercent(r.visits ?? 0,r.exit_pageviews)} : {}),

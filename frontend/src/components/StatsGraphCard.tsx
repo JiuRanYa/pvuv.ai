@@ -81,7 +81,7 @@ export function StatsGraphCard({
     {
       key: 'visit_duration_ms',
       label: t('kpi.duration'),
-      value: overview ? fmtDuration(overview.visit_duration_ms) : '—',
+      value: overview?.visit_duration_ms == null ? '—' : fmtDuration(overview.visit_duration_ms),
     },
   ];
 
